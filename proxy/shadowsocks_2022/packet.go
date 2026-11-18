@@ -10,9 +10,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"bytes"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 )
 
 type UDPCodec struct {
@@ -86,10 +88,11 @@ func (c *UDPCodec) GetSession(sessionID uint64) *ServerUDPSession {
 	if c.sessions == nil {
 		return nil
 	}
-	return c.sessions.GetOrCreate(sessionID)
+	return c.sessions.lookup(sessionID)
 }
 
 type DecodedUDPPacket struct {
+	session         *ServerUDPSession
 	SessionID       uint64
 	PacketID        uint64
 	HeaderType      byte
@@ -194,6 +197,10 @@ func parsePlainUDPPacket(sessionID, packetID uint64, bodyPlain []byte) (DecodedU
 }
 
 func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
+	return c.decodePacket(data, nil)
+}
+
+func (c *UDPCodec) decodePacket(data []byte, user *protocol.MemoryUser) (DecodedUDPPacket, error) {
 	if len(data) < PacketMinimalHeaderSize {
 		return DecodedUDPPacket{}, ErrPacketTooShort
 	}
@@ -215,11 +222,6 @@ func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		sessionID := binary.BigEndian.Uint64(plain[:8])
 		packetID := binary.BigEndian.Uint64(plain[8:16])
 
-		sessionItem := c.sessions.GetOrCreate(sessionID)
-		if !sessionItem.CheckPacketID(packetID) {
-			return DecodedUDPPacket{}, ErrPacketIdNotUnique
-		}
-
 		decoded, err := parsePlainUDPPacket(sessionID, packetID, plain[16:])
 		if err != nil {
 			return DecodedUDPPacket{}, err
@@ -229,8 +231,7 @@ func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 			return DecodedUDPPacket{}, ErrBadHeaderType
 		}
 
-		sessionItem.AddPacketID(packetID)
-		return decoded, nil
+		return c.sessions.accept(decoded, user, c.psk, nil)
 	}
 
 	// AES mode
@@ -239,17 +240,14 @@ func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 	sessionID := binary.BigEndian.Uint64(rawHeader[:8])
 	packetID := binary.BigEndian.Uint64(rawHeader[8:16])
 
-	sessionItem := c.sessions.GetOrCreate(sessionID)
-	if !sessionItem.CheckPacketID(packetID) {
-		return DecodedUDPPacket{}, ErrPacketIdNotUnique
-	}
-
-	return sessionItem.DecryptAESPayload(c.method, c.psk, sessionID, packetID, rawHeader[:], data[16:])
+	return c.sessions.decodeAES(c.method, c.psk, user, sessionID, packetID, rawHeader[:], data[16:])
 }
 
-func (s *ServerUDPSession) DecryptAESPayload(method *CipherMethod, psk []byte, sessionID, packetID uint64, rawHeader, bodyCipher []byte) (DecodedUDPPacket, error) {
-	bodyAead := s.clientBodyCipher
-	isNewCipher := false
+func (m *UDPSessionManager) decodeAES(method *CipherMethod, psk []byte, user *protocol.MemoryUser, sessionID, packetID uint64, rawHeader, bodyCipher []byte) (DecodedUDPPacket, error) {
+	var bodyAead cipher.AEAD
+	if cached := m.lookup(sessionID); cached != nil && bytes.Equal(cached.UserPSK, psk) {
+		bodyAead = cached.clientBodyCipher
+	}
 	if bodyAead == nil {
 		bodyKey := DeriveSessionSubKey(psk, rawHeader[:8], method.KeySaltLength)
 		var err error
@@ -257,7 +255,6 @@ func (s *ServerUDPSession) DecryptAESPayload(method *CipherMethod, psk []byte, s
 		if err != nil {
 			return DecodedUDPPacket{}, err
 		}
-		isNewCipher = true
 	}
 
 	bodyNonce := rawHeader[4:16]
@@ -275,18 +272,12 @@ func (s *ServerUDPSession) DecryptAESPayload(method *CipherMethod, psk []byte, s
 		return DecodedUDPPacket{}, ErrBadHeaderType
 	}
 
-	s.AddPacketID(packetID)
-
-	if isNewCipher {
-		s.clientBodyCipher = bodyAead
-	}
-
-	return decoded, nil
+	return m.accept(decoded, user, psk, bodyAead)
 }
 
 func (s *ServerUDPSession) EnsureServerState(method *CipherMethod, psk []byte) error {
-	s.Lock()
-	defer s.Unlock()
+	s.udpReplyState.mu.Lock()
+	defer s.udpReplyState.mu.Unlock()
 	if s.ServerSessionID != 0 {
 		return nil
 	}
@@ -303,6 +294,9 @@ func (s *ServerUDPSession) EnsureServerState(method *CipherMethod, psk []byte) e
 	if method.IsChaCha {
 		var err error
 		s.serverChaCha, err = method.NewUDPCipher(psk)
+		if err != nil {
+			s.ServerSessionID = 0
+		}
 		return err
 	}
 

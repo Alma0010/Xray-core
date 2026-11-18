@@ -52,9 +52,14 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		paddingScheme:  config.PaddingScheme,
 		rejectHTTP:     config.RejectHttp,
 	}
-	if s.rejectHTTP {
-		s.authSlots = make(chan struct{}, 128)
+	limit := config.MaxPendingAuth
+	if limit == 0 {
+		limit = 128
 	}
+	if limit > 65535 {
+		return nil, errors.New("anytls: maxPendingAuth exceeds 65535")
+	}
+	s.authSlots = make(chan struct{}, int(limit))
 	users := make(map[[32]byte]*protocol.MemoryUser)
 	emailIndex := make(map[string][32]byte)
 	for _, u := range config.Users {
@@ -70,7 +75,7 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		users[sum] = mu
 		emailIndex[mu.Email] = sum
 	}
-	s.store.Store(&userStoreSnapshot{users: users, emailIndex: emailIndex})
+	s.store.Store(newUserStoreSnapshot(users, emailIndex))
 	// start updater loop
 	go s.userUpdaterLoop()
 	return s, nil
@@ -86,16 +91,14 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) Process(ctx context.Context, network xnet.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
-	if s.rejectHTTP {
-		select {
-		case s.authSlots <- struct{}{}:
-		default:
-			return errors.New("anytls: authentication limit reached")
-		}
+	select {
+	case s.authSlots <- struct{}{}:
+	default:
+		return errors.New("anytls: authentication limit reached")
 	}
 	var released bool
 	releaseAuth := func() {
-		if s.rejectHTTP && !released {
+		if !released {
 			<-s.authSlots
 			released = true
 		}

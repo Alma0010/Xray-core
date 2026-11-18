@@ -73,7 +73,7 @@ func startHTTPTestServer(t *testing.T, enabled bool) (*Server, *httpTestDispatch
 	s := &Server{policyManager: httpTestPolicy{}, rejectHTTP: enabled, authSlots: make(chan struct{}, 128)}
 	user := &protocol.MemoryUser{Email: "test-user", Account: &MemoryAccount{Password: "test-password"}}
 	sum := sha256.Sum256([]byte("test-password"))
-	s.store.Store(&userStoreSnapshot{users: map[[32]byte]*protocol.MemoryUser{sum: user}, emailIndex: map[string][32]byte{user.Email: sum}})
+	s.store.Store(newUserStoreSnapshot(map[[32]byte]*protocol.MemoryUser{sum: user}, map[string][32]byte{user.Email: sum}))
 	dispatcher := &httpTestDispatcher{}
 	ctx, cancel := context.WithCancel(context.Background())
 	var workers sync.WaitGroup
@@ -295,13 +295,21 @@ func TestAnyTLSBinaryAndDisabledRejection(t *testing.T) {
 	}
 }
 
+func TestPendingAuthLimitWithoutHTTP(t *testing.T) {
+	s := &Server{authSlots: make(chan struct{}, 1)}
+	s.authSlots <- struct{}{}
+	if err := s.Process(context.Background(), xnet.Network_TCP, nil, nil); err == nil || !strings.Contains(err.Error(), "authentication limit") {
+		t.Fatalf("expected pre-authentication limit, got %v", err)
+	}
+}
+
 func TestAnyTLSShortHTTPPrefixPreservesKnownHash(t *testing.T) {
 	s, _, connect := startHTTPTestServer(t, true)
 	short := []byte("GET / HTTP/1.0\r\n\r\n")
 	var sum [32]byte
 	copy(sum[:], short)
 	user := &protocol.MemoryUser{Email: "known-prefix", Account: &MemoryAccount{Password: "fixture-only"}}
-	s.store.Store(&userStoreSnapshot{users: map[[32]byte]*protocol.MemoryUser{sum: user}})
+	s.store.Store(newUserStoreSnapshot(map[[32]byte]*protocol.MemoryUser{sum: user}, nil))
 	conn := connect()
 	defer conn.Close()
 	conn.Write(short)

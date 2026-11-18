@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"time"
 )
 
@@ -33,20 +34,16 @@ func completeShortHTTP(prefix []byte) bool {
 	return err == nil && request.ProtoMajor == 1 && request.ProtoMinor <= 1
 }
 
-// This scan runs only for a short, complete HTTP-looking prefix. Normal AnyTLS
-// authentication keeps the existing constant-time hash-map lookup.
+// A fragmented credential can share its prefix with a complete short HTTP request.
 func (s *Server) matchesUserPrefix(prefix []byte) bool {
 	if len(prefix) > 32 {
 		var sum [32]byte
 		copy(sum[:], prefix)
 		return s.loadStore().users[sum] != nil
 	}
-	for sum := range s.loadStore().users {
-		if bytes.Equal(sum[:len(prefix)], prefix) {
-			return true
-		}
-	}
-	return false
+	hashes := s.loadStore().sortedHashes
+	i := sort.Search(len(hashes), func(i int) bool { return bytes.Compare(hashes[i][:len(prefix)], prefix) >= 0 })
+	return i < len(hashes) && bytes.HasPrefix(hashes[i][:], prefix)
 }
 
 // The connection is already decrypted by the inbound TLS transport. Reinsert

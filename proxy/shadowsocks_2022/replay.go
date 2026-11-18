@@ -1,15 +1,16 @@
 package shadowsocks_2022
 
 import (
+	"bytes"
 	"crypto/cipher"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport"
 )
 
@@ -85,99 +86,147 @@ type ServerUDPSession struct {
 
 	clientBodyCipher cipher.AEAD
 
+	*udpReplyState
+
+	manager     *UDPSessionManager
+	link        atomic.Pointer[transport.Link]
+	timer       atomic.Pointer[signal.ActivityTimer]
+	currentConn atomic.Value // stores stat.Connection
+}
+
+type udpReplyState struct {
+	mu                sync.Mutex
 	ServerSessionID   uint64
 	ServerPacketID    atomic.Uint64
 	serverBodyCipher  cipher.AEAD
 	serverHeaderBlock cipher.Block
 	serverChaCha      cipher.AEAD
-
-	manager     *UDPSessionManager
-	link        atomic.Pointer[transport.Link]
-	timer       *signal.ActivityTimer
-	currentConn atomic.Value // stores stat.Connection
 }
 
-func (s *ServerUDPSession) CheckPacketID(packetID uint64) bool {
-	s.Lock()
-	defer s.Unlock()
-	if s.Window == nil {
-		s.Window = new(SlidingWindow)
-	}
-	return s.Window.Check(packetID)
-}
-
-func (s *ServerUDPSession) AddPacketID(packetID uint64) {
-	s.Lock()
-	defer s.Unlock()
-	if s.Window == nil {
-		s.Window = new(SlidingWindow)
-	}
-	s.Window.Add(packetID)
-}
+const maxUDPSessions = 65536
 
 type UDPSessionManager struct {
-	sessions  *utils.TypedSyncMap[uint64, *ServerUDPSession]
+	mu        sync.Mutex
+	sessions  map[uint64]*ServerUDPSession
 	timeout   time.Duration
-	lastClean atomic.Int64 // Unix timestamp in seconds
+	lastClean int64
+	capacity  int
 }
 
 func NewUDPSessionManager(timeout time.Duration) *UDPSessionManager {
-	return &UDPSessionManager{
-		sessions: utils.NewTypedSyncMap[uint64, *ServerUDPSession](),
-		timeout:  timeout,
+	if timeout <= 0 {
+		timeout = time.Minute
 	}
+	return &UDPSessionManager{sessions: make(map[uint64]*ServerUDPSession), timeout: timeout, capacity: maxUDPSessions}
 }
 
-func (m *UDPSessionManager) GetOrCreate(sessionID uint64) *ServerUDPSession {
-	now := time.Now().Unix()
-	if s, ok := m.sessions.Load(sessionID); ok {
-		s.LastActive.Store(now)
-		return s
-	}
+// Lookup does not allocate a session or extend its lifetime.
+func (m *UDPSessionManager) lookup(id uint64) *ServerUDPSession {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessions[id]
+}
 
-	s := &ServerUDPSession{
-		SessionID: sessionID,
-		manager:   m,
+// Called under m.mu after authentication, or after route selection for a relay.
+func (m *UDPSessionManager) create(s *ServerUDPSession, now int64) bool {
+	if now-m.lastClean >= 30 {
+		m.lastClean = now
+		var expired []*ServerUDPSession
+		for id, other := range m.sessions {
+			if now-other.LastActive.Load() > int64(m.timeout/time.Second) {
+				delete(m.sessions, id)
+				expired = append(expired, other)
+			}
+		}
+		if len(expired) != 0 {
+			go func() {
+				for _, old := range expired {
+					old.Close()
+				}
+			}()
+		}
+	}
+	if len(m.sessions) >= m.capacity {
+		return false
+	}
+	m.sessions[s.SessionID] = s
+	return true
+}
+
+func (m *UDPSessionManager) GetOrCreate(id uint64) *ServerUDPSession {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().Unix()
+	s := m.sessions[id]
+	if s == nil {
+		s = &ServerUDPSession{SessionID: id, manager: m, udpReplyState: new(udpReplyState)}
+		if !m.create(s, now) {
+			return nil
+		}
 	}
 	s.LastActive.Store(now)
-
-	actual, loaded := m.sessions.LoadOrStore(sessionID, s)
-	if loaded {
-		actual.LastActive.Store(now)
-		return actual
-	}
-
-	// Trigger cleanup if at least 30 seconds have passed since last cleanup
-	last := m.lastClean.Load()
-	if now-last > 30 && m.lastClean.CompareAndSwap(last, now) {
-		go m.cleanup(now)
-	}
-
 	return s
 }
 
-func (m *UDPSessionManager) cleanup(now int64) {
-	timeoutSec := int64(m.timeout.Seconds())
-	if timeoutSec <= 0 {
-		timeoutSec = 60
-	}
-	m.sessions.Range(func(k uint64, v *ServerUDPSession) bool {
-		if now-v.LastActive.Load() > timeoutSec {
-			m.sessions.Delete(k)
-			v.Close()
+// Only fully verified packets can commit state. Admission, replay checks, and
+// ownership are serialized across all network paths for a client session.
+func (m *UDPSessionManager) accept(p DecodedUDPPacket, user *protocol.MemoryUser, key []byte, aead cipher.AEAD) (DecodedUDPPacket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.sessions[p.SessionID]
+	now := time.Now().Unix()
+	if s == nil {
+		s = &ServerUDPSession{SessionID: p.SessionID, manager: m, Window: new(SlidingWindow), udpReplyState: new(udpReplyState), User: user, UserPSK: key, clientBodyCipher: aead}
+		if !m.create(s, now) {
+			return DecodedUDPPacket{}, errors.New("UDP session limit reached")
 		}
-		return true
-	})
+	}
+	if s.User != user && (s.User == nil || user == nil || s.User.Email != user.Email || s.User.Level != user.Level) {
+		return DecodedUDPPacket{}, errors.New("UDP session owner changed")
+	}
+	if s.Window == nil || !bytes.Equal(s.UserPSK, key) || !s.Window.CheckAndAdd(p.PacketID) {
+		return DecodedUDPPacket{}, ErrPacketIdNotUnique
+	}
+	s.LastActive.Store(now)
+	p.session = s
+	return p, nil
 }
 
-func (m *UDPSessionManager) Delete(sessionID uint64) {
-	m.sessions.Delete(sessionID)
+// Closing a link must preserve the replay window for the session lifetime.
+// A late callback from an old link cannot remove the current generation.
+func (m *UDPSessionManager) retire(s *ServerUDPSession) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions[s.SessionID] != s {
+		return
+	}
+	if s.Window == nil {
+		delete(m.sessions, s.SessionID)
+		return
+	}
+	next := &ServerUDPSession{SessionID: s.SessionID, manager: m, Window: s.Window, udpReplyState: s.udpReplyState, User: s.User, UserPSK: s.UserPSK, clientBodyCipher: s.clientBodyCipher}
+	next.LastActive.Store(s.LastActive.Load())
+	m.sessions[s.SessionID] = next
+}
+
+func (m *UDPSessionManager) Delete(id uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.sessions, id)
 }
 
 func (m *UDPSessionManager) EncodeServerPacket(method *CipherMethod, psk []byte, clientSessionID uint64, dest net.Destination, payload []byte) ([]byte, error) {
-	sessionItem := m.GetOrCreate(clientSessionID)
+	sessionItem := m.lookup(clientSessionID)
+	if sessionItem == nil {
+		return nil, errors.New("unknown UDP session")
+	}
+	return sessionItem.encodeReply(method, psk, dest, payload)
+}
+
+func (sessionItem *ServerUDPSession) encodeReply(method *CipherMethod, psk []byte, dest net.Destination, payload []byte) ([]byte, error) {
 	if err := sessionItem.EnsureServerState(method, psk); err != nil {
 		return nil, err
 	}
-	return sessionItem.EncodeServerPacket(method, clientSessionID, dest, payload)
+	sessionItem.LastActive.Store(time.Now().Unix())
+	return sessionItem.EncodeServerPacket(method, sessionItem.SessionID, dest, payload)
 }

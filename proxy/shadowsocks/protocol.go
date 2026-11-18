@@ -80,6 +80,7 @@ func ReadTCPSessionWithCache(validator *Validator, reader io.Reader, cacheKey st
 	bs := buffer.Bytes()
 	user, aead, _, ivLen, err := validator.GetWithCache(bs, protocol.RequestCommandTCP, cacheKey)
 
+	salt := append([]byte(nil), bs[:ivLen]...)
 	switch err {
 	case ErrNotFound:
 		drainer.AcknowledgeReceive(int(buffer.Len()))
@@ -133,6 +134,11 @@ func ReadTCPSessionWithCache(validator *Validator, reader io.Reader, cacheKey st
 		return nil, nil, drain.WithError(drainer, reader, errors.New("invalid remote address."))
 	}
 
+	if aead != nil && !validator.acceptSalt(user.Account.(*MemoryAccount), salt) {
+		buf.ReleaseMulti(br.Buffer)
+		drainer.AcknowledgeReceive(int(buffer.Len()))
+		return nil, nil, drain.WithError(drainer, reader, ErrIVNotUnique)
+	}
 	return request, br, nil
 }
 
@@ -239,6 +245,10 @@ func DecodeUDPPacket(validator *Validator, payload *buf.Buffer) (*protocol.Reque
 
 // DecodeUDPPacketWithUser 基于已知用户解码 UDP 包（不修改 Validator）
 func DecodeUDPPacketWithUser(user *protocol.MemoryUser, payload *buf.Buffer) (*protocol.RequestHeader, *buf.Buffer, error) {
+	return decodeUDPPacketWithUser(nil, user, payload)
+}
+
+func decodeUDPPacketWithUser(validator *Validator, user *protocol.MemoryUser, payload *buf.Buffer) (*protocol.RequestHeader, *buf.Buffer, error) {
 	account, ok := user.Account.(*MemoryAccount)
 	if !ok {
 		return nil, nil, errors.New("expected MemoryAccount returned from validator")
@@ -246,8 +256,16 @@ func DecodeUDPPacketWithUser(user *protocol.MemoryUser, payload *buf.Buffer) (*p
 
 	// 直接使用账户的 Cipher 在原有缓冲区上解密（与 DecodeUDPPacket 行为一致）
 	if account.Cipher.IsAEAD() {
+		saltLen := account.Cipher.IVSize()
+		if payload.Len() <= saltLen {
+			return nil, nil, errors.New("insufficient UDP data")
+		}
+		salt := payload.BytesTo(saltLen)
 		if err := account.Cipher.DecodePacket(account.Key, payload); err != nil {
 			return nil, nil, errors.New("failed to decrypt UDP payload").Base(err)
+		}
+		if validator != nil && !validator.acceptSalt(account, salt) {
+			return nil, nil, ErrIVNotUnique
 		}
 	} else {
 		if account.Cipher.IVSize() > 0 {
@@ -301,6 +319,9 @@ func DecodeUDPPacketWithCache(validator *Validator, payload *buf.Buffer, cacheKe
 	}
 
 	if account.Cipher.IsAEAD() {
+		if !validator.acceptSalt(account, rawPayload[:account.Cipher.IVSize()]) {
+			return nil, nil, ErrIVNotUnique
+		}
 		payload.Clear()
 		payload.Write(d)
 	} else {

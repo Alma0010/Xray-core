@@ -20,6 +20,7 @@ message ServerConfig {
   string padding_scheme = 2;
   // Reply to unauthenticated HTTP/1.x requests with a built-in nginx-style 404.
   bool reject_http = 3;
+  uint32 max_pending_auth = 4; // Zero selects the default of 128.
 }
 
 message ClientConfig {

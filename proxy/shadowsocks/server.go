@@ -146,7 +146,7 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 
 			if inbound.User != nil {
 				// 已知会话用户，直接基于该用户解码，避免修改全局 validator
-				request, data, err = DecodeUDPPacketWithUser(inbound.User, payload)
+				request, data, err = decodeUDPPacketWithUser(s.validator, inbound.User, payload)
 			} else {
 				// 优化：传递源地址作为缓存键
 				cacheKey := ""

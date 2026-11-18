@@ -21,14 +21,16 @@ type AnyTLSUser struct {
 type AnyTLSServerConfig struct {
 	Users []*AnyTLSUser `json:"users"`
 	// Easier authoring: accept padding scheme as lines and join internally
-	PaddingScheme []string `json:"paddingScheme"`
-	RejectHTTP    bool     `json:"rejectHTTP"`
+	PaddingScheme  []string `json:"paddingScheme"`
+	RejectHTTP     bool     `json:"rejectHTTP"`
+	MaxPendingAuth uint32   `json:"maxPendingAuth"`
 }
 
 func (c *AnyTLSServerConfig) Build() (proto.Message, error) {
 	cfg := &anytls.ServerConfig{
-		Users:      make([]*protocol.User, 0, len(c.Users)),
-		RejectHttp: c.RejectHTTP,
+		Users:          make([]*protocol.User, 0, len(c.Users)),
+		RejectHttp:     c.RejectHTTP,
+		MaxPendingAuth: c.MaxPendingAuth,
 	}
 	if len(c.PaddingScheme) > 0 {
 		cfg.PaddingScheme = strings.Join(c.PaddingScheme, "\n")

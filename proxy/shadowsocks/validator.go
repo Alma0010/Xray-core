@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/xtls/xray-core/common/antireplay"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
 )
@@ -28,6 +29,8 @@ import (
 // - 攻击防御：失效用户第2次尝试直接拒绝，避免遍历10万用户
 type Validator struct {
 	sync.RWMutex
+	replayOnce    sync.Once
+	replay        *antireplay.ShardedBloomRing
 	users         []*protocol.MemoryUser
 	emailIndex    map[string]*protocol.MemoryUser // Email -> User 的快速索引
 	userCache     *UserCache                      // 基于源地址的用户缓存
@@ -39,6 +42,15 @@ type Validator struct {
 	isRelayNode     bool // 标记节点是否处于中转环境（检测到后保持）
 	defenseEnabled  bool // 攻击防御是否已启用（确认非中转后才启用）
 	detectionActive bool // 是否正在进行环境检测（检测完成后固定）
+}
+
+// One bounded filter per inbound covers TCP and UDP and survives user-list updates.
+func (v *Validator) acceptSalt(account *MemoryAccount, salt []byte) bool {
+	v.replayOnce.Do(func() { v.replay = antireplay.NewDefaultShardedBloomRing() })
+	mac := hmac.New(sha256.New, account.Key)
+	mac.Write([]byte{byte(account.CipherType)})
+	mac.Write(salt)
+	return v.replay.Check(mac.Sum(nil))
 }
 
 var ErrNotFound = errors.New("Not Found")

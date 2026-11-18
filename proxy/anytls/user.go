@@ -1,8 +1,10 @@
 package anytls
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"sort"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -10,8 +12,20 @@ import (
 )
 
 type userStoreSnapshot struct {
-	users      map[[32]byte]*protocol.MemoryUser // sha256(password)->user
-	emailIndex map[string][32]byte               // email -> sha256(password)
+	sortedHashes [][32]byte
+	users        map[[32]byte]*protocol.MemoryUser // sha256(password)->user
+	emailIndex   map[string][32]byte               // email -> sha256(password)
+}
+
+func newUserStoreSnapshot(users map[[32]byte]*protocol.MemoryUser, emails map[string][32]byte) *userStoreSnapshot {
+	hashes := make([][32]byte, 0, len(users))
+	for hash := range users {
+		if looksLikeHTTP(hash[:]) {
+			hashes = append(hashes, hash)
+		}
+	}
+	sort.Slice(hashes, func(i, j int) bool { return bytes.Compare(hashes[i][:], hashes[j][:]) < 0 })
+	return &userStoreSnapshot{users: users, emailIndex: emails, sortedHashes: hashes}
 }
 
 func (s *Server) loadStore() *userStoreSnapshot {
@@ -174,5 +188,5 @@ func (s *Server) applyPending() {
 		newUsers[sum] = mu
 		newEmail[email] = sum
 	}
-	s.store.Store(&userStoreSnapshot{users: newUsers, emailIndex: newEmail})
+	s.store.Store(newUserStoreSnapshot(newUsers, newEmail))
 }

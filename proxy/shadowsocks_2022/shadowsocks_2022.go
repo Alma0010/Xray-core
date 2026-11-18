@@ -19,7 +19,7 @@ import (
 
 func (s *ServerUDPSession) UpdateConn(conn stat.Connection) {
 	s.currentConn.Store(conn)
-	s.timer.Update()
+	s.timer.Load().Update()
 }
 
 func (s *ServerUDPSession) WriteToClient(b []byte) error {
@@ -36,8 +36,8 @@ func (s *ServerUDPSession) WriteToClient(b []byte) error {
 }
 
 func (s *ServerUDPSession) Close() {
-	if s.timer != nil {
-		s.timer.SetTimeout(0)
+	if timer := s.timer.Load(); timer != nil {
+		timer.SetTimeout(0)
 	}
 	if link := s.link.Load(); link != nil {
 		common.Interrupt(link.Reader)
@@ -88,13 +88,13 @@ func (s *ServerUDPSession) EnsureLink(
 	}
 
 	sessionPolicy := policyManager.ForLevel(level)
-	s.timer = signal.CancelAfterInactivity(sessCtx, func() {
+	s.timer.Store(signal.CancelAfterInactivity(sessCtx, func() {
 		if s.manager != nil {
-			s.manager.Delete(s.SessionID)
+			s.manager.retire(s)
 		}
 		s.Close()
 		cancel()
-	}, sessionPolicy.Timeouts.ConnectionIdle)
+	}, sessionPolicy.Timeouts.ConnectionIdle))
 	s.link.Store(link)
 
 	go handleUDPResponse(s, link, dest, responseEncoder)
@@ -111,13 +111,13 @@ func ResetTCPConn(conn net.Conn) {
 }
 
 func handleUDPResponse(s *ServerUDPSession, link *transport.Link, fallbackDest net.Destination, encode func(dest net.Destination, payload []byte) ([]byte, error)) {
-	defer s.timer.SetTimeout(0)
+	defer s.timer.Load().SetTimeout(0)
 	for {
 		resMb, err := link.Reader.ReadMultiBuffer()
 		if err != nil {
 			return
 		}
-		s.timer.Update()
+		s.timer.Load().Update()
 		for i, rb := range resMb {
 			b := rb.Bytes()
 			if encode != nil {
