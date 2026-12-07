@@ -25,6 +25,7 @@ import (
 	"github.com/xtls/xray-core/proxy/anytls/singbridge"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 type session struct {
@@ -44,14 +45,15 @@ type session struct {
 	closed      atomic.Bool
 	seq         uint64
 
-	server           *Server
-	dispatcher       routing.Dispatcher
-	handshakeDone    bool
-	clientPaddingMD5 string
-	noTLS            bool
-	idleMu           sync.Mutex
-	lastReadTime     time.Time
-	connectionIdle   time.Duration
+	server            *Server
+	dispatcher        routing.Dispatcher
+	handshakeDone     bool
+	clientPaddingMD5  string
+	clientNamePresent bool
+	noTLS             bool
+	idleMu            sync.Mutex
+	lastReadTime      time.Time
+	connectionIdle    time.Duration
 
 	client       *Client
 	nextSID      atomic.Uint32
@@ -138,6 +140,15 @@ func (s *session) dispatchContext(ctx context.Context, st *stream) context.Conte
 		return st.dispatchCtx
 	}
 	dispatchCtx := sessionctx.SubContextFromMuxInbound(ctx)
+	if s.handshakeDone && s.conn != nil && tls.ProbeHelloEnabled(s.conn.LocalAddr()) {
+		if content := sessionctx.ContentFromContext(dispatchCtx); content != nil {
+			if s.clientNamePresent {
+				content.SetAttribute("probe_anytls_client_name", "present")
+			} else {
+				content.SetAttribute("probe_anytls_client_name", "absent")
+			}
+		}
+	}
 	if s.noTLS {
 		if content := sessionctx.ContentFromContext(dispatchCtx); content != nil {
 			content.SetAttribute("anytls", "notls")
@@ -582,6 +593,10 @@ func (s *session) readLoop(ctx context.Context) error {
 						continue
 					}
 					switch kv[0] {
+					case "client":
+						if strings.TrimSpace(kv[1]) != "" {
+							s.clientNamePresent = true
+						}
 					case "v":
 						if v, err := strconv.Atoi(kv[1]); err == nil {
 							s.peerVersion = byte(v)

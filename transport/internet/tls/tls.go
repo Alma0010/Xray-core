@@ -31,6 +31,7 @@ var (
 type Conn struct {
 	*tls.Conn
 	suppressCloseNotify atomic.Bool
+	probeHello          *probeHelloCapture
 }
 
 const tlsCloseTimeout = 250 * time.Millisecond
@@ -77,8 +78,29 @@ func Client(c net.Conn, config *tls.Config) net.Conn {
 
 // Server initiates a TLS server handshake on the given connection.
 func Server(c net.Conn, config *tls.Config) net.Conn {
-	tlsConn := tls.Server(c, config)
-	return &Conn{Conn: tlsConn}
+	if config == nil || !ProbeHelloEnabled(c.LocalAddr()) {
+		return &Conn{Conn: tls.Server(c, config)}
+	}
+	capture := newProbeHelloCapture()
+	cloned := config.Clone()
+	previous := cloned.GetConfigForClient
+	cloned.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		capture.record(hello)
+		if previous != nil {
+			return previous(hello)
+		}
+		return nil, nil
+	}
+	return &Conn{Conn: tls.Server(c, cloned), probeHello: capture}
+}
+
+// ProbeHello returns opt-in, connection-scoped metadata after a client hello.
+// It is a partial fingerprint, not a determination of client implementation.
+func (c *Conn) ProbeHello() (ProbeHello, bool) {
+	if c.probeHello == nil {
+		return ProbeHello{}, false
+	}
+	return c.probeHello.snapshot()
 }
 
 type UConn struct {
