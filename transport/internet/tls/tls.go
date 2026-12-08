@@ -103,6 +103,14 @@ func (c *Conn) ProbeHello() (ProbeHello, bool) {
 	return c.probeHello.snapshot()
 }
 
+// ProbeJA4 returns the opt-in ClientHello JA4 after authentication.
+func (c *Conn) ProbeJA4() (string, bool) {
+	if c.probeHello == nil {
+		return "", false
+	}
+	return c.probeHello.ja4Fingerprint()
+}
+
 type UConn struct {
 	*utls.UConn
 	suppressCloseNotify atomic.Bool

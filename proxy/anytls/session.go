@@ -50,6 +50,7 @@ type session struct {
 	handshakeDone     bool
 	clientPaddingMD5  string
 	clientNamePresent bool
+	clientNameMatch   bool
 	noTLS             bool
 	idleMu            sync.Mutex
 	lastReadTime      time.Time
@@ -144,6 +145,9 @@ func (s *session) dispatchContext(ctx context.Context, st *stream) context.Conte
 		if content := sessionctx.ContentFromContext(dispatchCtx); content != nil {
 			if s.clientNamePresent {
 				content.SetAttribute("probe_anytls_client_name", "present")
+				if s.clientNameMatch {
+					content.SetAttribute("probe_anytls_client_0011", "match")
+				}
 			} else {
 				content.SetAttribute("probe_anytls_client_name", "absent")
 			}
@@ -584,6 +588,8 @@ func (s *session) readLoop(ctx context.Context) error {
 			}
 			if text != "" {
 				lines := strings.Split(text, "\n")
+				clientSeen := false
+				clientDuplicate := false
 				for _, line := range lines {
 					if line == "" {
 						continue
@@ -594,7 +600,15 @@ func (s *session) readLoop(ctx context.Context) error {
 					}
 					switch kv[0] {
 					case "client":
-						if strings.TrimSpace(kv[1]) != "" {
+						name := strings.TrimSpace(kv[1])
+						if clientSeen || clientDuplicate {
+							s.clientNameMatch = false
+							clientDuplicate = true
+						} else {
+							s.clientNameMatch = s.conn != nil && tls.ProbeHelloEnabled(s.conn.LocalAddr()) && name == "sing-anytls/0.0.11"
+						}
+						clientSeen = true
+						if name != "" {
 							s.clientNamePresent = true
 						}
 					case "v":

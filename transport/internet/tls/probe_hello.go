@@ -8,6 +8,10 @@ import (
 	"encoding/json"
 	"net"
 	"sync"
+
+	"github.com/lingulingo/tlsprint/hello"
+	"github.com/lingulingo/tlsprint/iana"
+	"github.com/lingulingo/tlsprint/ja4"
 )
 
 // ProbeHello is bounded metadata for an opt-in TLS connection. The digest is
@@ -61,10 +65,12 @@ func ProbeHelloEnabled(addr net.Addr) bool {
 
 type probeHelloCapture struct {
 	sync.Mutex
-	shape     probeHelloShape
-	truncated bool
-	value     ProbeHello
-	ready     bool
+	shape      probeHelloShape
+	extensions []uint16
+	truncated  bool
+	value      ProbeHello
+	ja4        string
+	ready      bool
 }
 
 type probeHelloShape struct {
@@ -99,6 +105,7 @@ func (p *probeHelloCapture) record(h *gotls.ClientHelloInfo) {
 	signatures := append([]gotls.SignatureScheme(nil), h.SignatureSchemes[:capValues(len(h.SignatureSchemes))]...)
 	points := append([]uint8(nil), h.SupportedPoints[:capValues(len(h.SupportedPoints))]...)
 	protocols := append([]string(nil), h.SupportedProtos[:capValues(len(h.SupportedProtos))]...)
+	extensions := append([]uint16(nil), h.Extensions[:capValues(len(h.Extensions))]...)
 	for i, proto := range protocols {
 		if len(proto) > 32 {
 			protocols[i] = proto[:32]
@@ -107,10 +114,53 @@ func (p *probeHelloCapture) record(h *gotls.ClientHelloInfo) {
 	}
 	p.Lock()
 	p.shape = probeHelloShape{"client-hello-v1", h.ServerName != "", versions, ciphers, curves, signatures, points, protocols}
+	p.extensions = extensions
 	p.truncated = truncated
 	p.value.Fingerprint = ""
+	p.ja4 = ""
 	p.ready = true
 	p.Unlock()
+}
+
+// ja4Fingerprint is computed on demand after authentication. Incomplete
+// ClientHello metadata is deliberately not matched against a JA4 signature.
+func (p *probeHelloCapture) ja4Fingerprint() (string, bool) {
+	p.Lock()
+	defer p.Unlock()
+	if !p.ready || p.truncated {
+		return "", false
+	}
+	if p.ja4 != "" {
+		return p.ja4, true
+	}
+	ch := &hello.ClientHello{CipherSuites: p.shape.Ciphers}
+	for _, v := range p.shape.Versions {
+		if !iana.IsGrease(v) && v > ch.LegacyVersion {
+			ch.LegacyVersion = v
+		}
+	}
+	signatures := make([]uint16, len(p.shape.Signatures))
+	for i, value := range p.shape.Signatures {
+		signatures[i] = uint16(value)
+	}
+	for _, typ := range p.extensions {
+		ext := hello.Extension{Type: typ}
+		switch typ {
+		case iana.ExtSupportedVersions:
+			ext.Data = hello.EncodeSupportedVersions(p.shape.Versions)
+		case iana.ExtALPN:
+			ext.Data = hello.EncodeALPN(p.shape.Protocols)
+		case iana.ExtSignatureAlgorithms:
+			ext.Data = hello.EncodeSignatureAlgorithms(signatures)
+		}
+		ch.Extensions = append(ch.Extensions, ext)
+	}
+	fingerprint, err := ja4.Compute(ch)
+	if err != nil {
+		return "", false
+	}
+	p.ja4 = fingerprint.String()
+	return p.ja4, true
 }
 
 func (p *probeHelloCapture) snapshot() (ProbeHello, bool) {

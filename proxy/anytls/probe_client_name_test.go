@@ -42,4 +42,9 @@ func TestProbeClientNameIsScopedToEnabledListener(t *testing.T) {
 	if content.Attribute("probe_anytls_client_name") != "present" {
 		t.Fatal("declared client name was not captured")
 	}
+	s.clientNameMatch = true
+	content = sessionctx.ContentFromContext(s.dispatchContext(base, &stream{}))
+	if content.Attribute("probe_anytls_client_0011") != "match" {
+		t.Fatal("exact client name match was not attached to the stream")
+	}
 }
