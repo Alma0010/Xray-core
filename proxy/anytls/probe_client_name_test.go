@@ -2,7 +2,10 @@ package anytls
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
+	"strings"
 	"testing"
 
 	sessionctx "github.com/xtls/xray-core/common/session"
@@ -38,13 +41,29 @@ func TestProbeClientNameIsScopedToEnabledListener(t *testing.T) {
 		t.Fatal("missing client name was not captured")
 	}
 	s.clientNamePresent = true
+	s.clientNameDigest = probeClientDigest("sing-anytls/0.0.12")
 	content = sessionctx.ContentFromContext(s.dispatchContext(base, &stream{}))
 	if content.Attribute("probe_anytls_client_name") != "present" {
 		t.Fatal("declared client name was not captured")
+	}
+	want := sha256.Sum256([]byte("sing-anytls/0.0.12"))
+	if content.Attribute("probe_anytls_client_digest") != hex.EncodeToString(want[:]) {
+		t.Fatal("bounded digest was not attached to the authenticated stream")
 	}
 	s.clientNameMatch = true
 	content = sessionctx.ContentFromContext(s.dispatchContext(base, &stream{}))
 	if content.Attribute("probe_anytls_client_0011") != "match" {
 		t.Fatal("exact client name match was not attached to the stream")
+	}
+}
+
+func TestProbeClientDigestRejectsUnboundedAndNonPrintableNames(t *testing.T) {
+	for _, name := range []string{"", strings.Repeat("a", 129), "name\nother", "名字"} {
+		if probeClientDigest(name) != "" {
+			t.Fatalf("accepted invalid client name %q", name)
+		}
+	}
+	if len(probeClientDigest("sing-anytls/0.0.11")) != 64 {
+		t.Fatal("valid client name did not produce a digest")
 	}
 }

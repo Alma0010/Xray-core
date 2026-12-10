@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"io"
@@ -51,6 +52,7 @@ type session struct {
 	clientPaddingMD5  string
 	clientNamePresent bool
 	clientNameMatch   bool
+	clientNameDigest  string
 	noTLS             bool
 	idleMu            sync.Mutex
 	lastReadTime      time.Time
@@ -74,6 +76,21 @@ type session struct {
 }
 
 const serverHeartbeatTimeout = 30 * time.Second
+
+// The self-reported name is untrusted. Keep only a bounded digest for opt-in
+// observation; duplicate or malformed names must not produce a fingerprint.
+func probeClientDigest(name string) string {
+	if len(name) == 0 || len(name) > 128 {
+		return ""
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] > 0x7e {
+			return ""
+		}
+	}
+	sum := sha256.Sum256([]byte(name))
+	return hex.EncodeToString(sum[:])
+}
 
 type serverIdleReader struct {
 	buf.Reader
@@ -145,6 +162,9 @@ func (s *session) dispatchContext(ctx context.Context, st *stream) context.Conte
 		if content := sessionctx.ContentFromContext(dispatchCtx); content != nil {
 			if s.clientNamePresent {
 				content.SetAttribute("probe_anytls_client_name", "present")
+				if s.clientNameDigest != "" {
+					content.SetAttribute("probe_anytls_client_digest", s.clientNameDigest)
+				}
 				if s.clientNameMatch {
 					content.SetAttribute("probe_anytls_client_0011", "match")
 				}
@@ -603,9 +623,13 @@ func (s *session) readLoop(ctx context.Context) error {
 						name := strings.TrimSpace(kv[1])
 						if clientSeen || clientDuplicate {
 							s.clientNameMatch = false
+							s.clientNameDigest = ""
 							clientDuplicate = true
 						} else {
 							s.clientNameMatch = s.conn != nil && tls.ProbeHelloEnabled(s.conn.LocalAddr()) && name == "sing-anytls/0.0.11"
+							if s.conn != nil && tls.ProbeHelloEnabled(s.conn.LocalAddr()) {
+								s.clientNameDigest = probeClientDigest(name)
+							}
 						}
 						clientSeen = true
 						if name != "" {
