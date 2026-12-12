@@ -17,7 +17,10 @@ import (
 
 type SniffHeader struct {
 	domain string
+	ech    bool
 }
+
+func (s SniffHeader) HasECH() bool { return s.ech }
 
 func (s SniffHeader) Protocol() string {
 	return "quic"
@@ -71,6 +74,10 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 		return nil, common.ErrNoClue
 	}
 
+	// Reject non-QUIC datagrams before taking buffers from the pool.
+	if b[0]&0xc0 != 0xc0 {
+		return nil, errNotQUICInitial
+	}
 	// Crypto data separated across packets
 	cryptoLen := int32(0)
 	cryptoDataBuf := buf.NewWithSize(32767)
@@ -283,7 +290,7 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 			b = restPayload
 			continue
 		}
-		return &SniffHeader{domain: tlsHdr.Domain()}, nil
+		return &SniffHeader{domain: tlsHdr.Domain(), ech: tlsHdr.HasECH()}, nil
 	}
 	// All payload is parsed as valid QUIC packets, but we need more packets for crypto data to read client hello.
 	return nil, protocol.ErrProtoNeedMoreData

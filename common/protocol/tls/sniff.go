@@ -10,7 +10,11 @@ import (
 
 type SniffHeader struct {
 	domain string
+	ech    bool
 }
+
+// HasECH also covers GREASE. The outer name may differ from the requested destination.
+func (h *SniffHeader) HasECH() bool { return h.ech }
 
 func (h *SniffHeader) Protocol() string {
 	return "tls"
@@ -69,6 +73,8 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 		return errNotClientHello
 	}
 
+	var name []byte
+	var ech bool
 	for len(data) != 0 {
 		if len(data) < 4 {
 			return errNotClientHello
@@ -80,7 +86,10 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 			return errNotClientHello
 		}
 
-		if extension == 0x00 { /* extensionServerName */
+		if extension == 0xfe0d {
+			ech = true
+		}
+		if extension == 0x00 && name == nil { /* extensionServerName */
 			d := data[:length]
 			if len(d) < 2 {
 				return errNotClientHello
@@ -119,9 +128,8 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 					if b == '.' {
 						return errNotClientHello
 					}
-					serverName := string(d[:nameLen])
-					h.domain = serverName
-					return nil
+					name = d[:nameLen]
+					break
 				}
 				d = d[nameLen:]
 			}
@@ -129,6 +137,10 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 		data = data[length:]
 	}
 
+	if name != nil {
+		*h = SniffHeader{domain: string(name), ech: ech}
+		return nil
+	}
 	return errNotTLS
 }
 
